@@ -1,0 +1,26 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family:
+    Inter,
+    system-ui,
+    -apple-system,
+    Segoe UI,
+    Roboto,
+    sans-serif;
+  background:
+    radial-gradient(circle at 7% 8%, rgba(115, 184, 226, 0.28) 0%, transparent 30%),
+    radial-gradient(circle at 95% 12%, rgba(90, 203, 176, 0.22) 0%, transparent 34%),
+    radial-gradient(circle at 50% 100%, rgba(168, 214, 246, 0.16) 0%, transparent 48%),
+    linear-gradient(160deg, #f4fbff 0%, #ecf8ff 52%, #eefcf6 100%);
+  color: #0f172a;
+}
+
+#root {
+  min-height: 100vh;
+}
