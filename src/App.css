@@ -16,6 +16,44 @@
   color: #163a66;
 }
 
+.auth-cloud-hint {
+  margin: 0 0 0.75rem;
+  font-size: 0.88rem;
+  color: #3f5a7a;
+  line-height: 1.45;
+}
+
+.data-mode-banner {
+  border-radius: 12px;
+  padding: 0.65rem 0.85rem;
+  margin-bottom: 0.85rem;
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.data-mode-banner--cloud {
+  background: linear-gradient(180deg, #e8f6ff 0%, #dff0ff 100%);
+  border: 1px solid #9ec9ea;
+  color: #1a4a6e;
+}
+
+.data-mode-banner--local {
+  background: linear-gradient(180deg, #fff8f0 0%, #ffefe6 100%);
+  border: 1px solid #e8b896;
+  color: #6b3a18;
+}
+
+.data-mode-banner__title {
+  font-weight: 700;
+  margin-bottom: 0.35rem;
+}
+
+.data-mode-banner__lines {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
 .current-user {
   display: inline-block;
   margin-top: 0.35rem;

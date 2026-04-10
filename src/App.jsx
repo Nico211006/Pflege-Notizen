@@ -30,6 +30,47 @@ import {
   saveAppData,
   SESSION_KEY,
 } from './storage/index.js'
+import { isCloudMode, getSupabaseProjectHost } from './config/appMode.js'
+import { getSupabase } from './lib/supabaseClient.js'
+import { mapSupabaseAuthError } from './lib/mapSupabaseAuthError.js'
+import { rowToActivityEntry, rowToProfileUser } from './services/supabase/mappers.js'
+import * as sbData from './services/supabase/dataApi.js'
+import * as sbAdmin from './services/supabase/adminUsersApi.js'
+import { usernameToEmail } from './services/supabase/usernameEmail.js'
+
+const CLOUD = isCloudMode()
+const SUPABASE_PROJECT_HOST = getSupabaseProjectHost()
+
+function DataModeBanner({ cloud, host }) {
+  if (cloud) {
+    return (
+      <div className="data-mode-banner data-mode-banner--cloud" role="status">
+        <div className="data-mode-banner__title">Datenmodus: Online (Supabase)</div>
+        <div className="data-mode-banner__lines">
+          <span>
+            Projekt-Host: <strong>{host || '—'}</strong>
+          </span>
+          <span>
+            Alle Geräte müssen dieselbe App-URL mit derselben Konfiguration nutzen (nicht einmal localhost ohne .env und
+            einmal die Live-Website).
+          </span>
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div className="data-mode-banner data-mode-banner--local" role="alert">
+      <div className="data-mode-banner__title">Datenmodus: Nur dieses Gerät (localStorage)</div>
+      <div className="data-mode-banner__lines">
+        <span>
+          Benutzer, die auf einem anderen Gerät in der <strong>Online-App</strong> angelegt wurden, können sich hier{' '}
+          <strong>nicht</strong> anmelden. Nutzen Sie dieselbe gebaute App mit Supabase-Env oder importieren Sie Daten
+          per JSON.
+        </span>
+      </div>
+    </div>
+  )
+}
 
 const BACKUP_REMINDER_DAYS = 7
 const INACTIVITY_LOGOUT_MS = 15 * 60 * 1000
@@ -169,9 +210,11 @@ const readInitialAppData = () => {
 }
 
 function App() {
-  const [users, setUsers] = useState(() => readInitialAppData().users)
-  const [patientsByUser, setPatientsByUser] = useState(() => readInitialAppData().patientsByUser)
-  const [notesByUser, setNotesByUser] = useState(() => readInitialAppData().notesByUser)
+  const [users, setUsers] = useState(() => (CLOUD ? [] : readInitialAppData().users))
+  const [patientsByUser, setPatientsByUser] = useState(() =>
+    CLOUD ? {} : readInitialAppData().patientsByUser,
+  )
+  const [notesByUser, setNotesByUser] = useState(() => (CLOUD ? {} : readInitialAppData().notesByUser))
   const patientsByUserRef = useRef(patientsByUser)
   const notesByUserRef = useRef(notesByUser)
   const [currentUserId, setCurrentUserId] = useState(() => localStorage.getItem(SESSION_KEY) || '')
@@ -199,9 +242,17 @@ function App() {
   const [logSearch, setLogSearch] = useState('')
   const [logActionFilter, setLogActionFilter] = useState('all')
   const [logTimeFilter, setLogTimeFilter] = useState('all')
-  const [userActivityLogByUser, setUserActivityLogByUser] = useState(() => readInitialUserActivityLogByUser())
+  const [userActivityLogByUser, setUserActivityLogByUser] = useState(() =>
+    CLOUD ? {} : readInitialUserActivityLogByUser(),
+  )
   const [lastExportAtState, setLastExportAtState] = useState(null)
   const [inactivityWarningVisible, setInactivityWarningVisible] = useState(false)
+  const [authReady, setAuthReady] = useState(!CLOUD)
+  const [cloudError, setCloudError] = useState(null)
+  const [authGateMessage, setAuthGateMessage] = useState('')
+  const [online, setOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  )
   const fileInputRef = useRef(null)
   const searchInputRef = useRef(null)
   const keyboardNavRef = useRef({
@@ -236,7 +287,15 @@ function App() {
         current.map((p) => {
           if (p.id !== patientId) return p
           const log = Array.isArray(p.auditLog) ? p.auditLog : []
-          return { ...p, auditLog: [...log, entry].slice(-MAX_AUDIT_ENTRIES_PER_PATIENT) }
+          const nextPatient = { ...p, auditLog: [...log, entry].slice(-MAX_AUDIT_ENTRIES_PER_PATIENT) }
+          if (CLOUD) {
+            queueMicrotask(() =>
+              sbData.upsertPatient(nextPatient, currentUserId).catch((err) => {
+                setCloudError(err?.message || String(err))
+              }),
+            )
+          }
+          return nextPatient
         }),
       )
     },
@@ -260,6 +319,24 @@ function App() {
       const list = Array.isArray(prev[userId]) ? prev[userId] : []
       return { ...prev, [userId]: [...list, next].slice(-MAX_USER_ACTIVITY_ENTRIES_PER_USER) }
     })
+    if (CLOUD) {
+      sbData
+        .insertUserActivityRow({
+          id: next.id,
+          userId,
+          at: next.at,
+          action: next.action,
+          username: next.username,
+          patientId: next.patientId,
+          patientName: next.patientName,
+          noteId: next.noteId,
+          noteTitle: next.noteTitle,
+          noteType: next.noteType,
+        })
+        .catch((err) => {
+          setCloudError(err?.message || String(err))
+        })
+    }
   }, [])
 
   const backupReminder = useMemo(() => {
@@ -286,10 +363,12 @@ function App() {
   }, [currentUserId])
 
   useEffect(() => {
+    if (CLOUD) return
     saveAppData(users, patientsByUser, notesByUser)
   }, [users, patientsByUser, notesByUser])
 
   useEffect(() => {
+    if (CLOUD) return
     try {
       localStorage.setItem(USER_ACTIVITY_LOG_KEY, JSON.stringify(userActivityLogByUser))
     } catch (e) {
@@ -298,6 +377,7 @@ function App() {
   }, [userActivityLogByUser])
 
   useEffect(() => {
+    if (CLOUD) return
     const needsMigration = users.some((u) => !u.passwordHash && u.legacyPassword)
     if (!needsMigration) return
     let cancelled = false
@@ -320,9 +400,161 @@ function App() {
   }, [users])
 
   useEffect(() => {
+    if (CLOUD) return
     if (currentUserId) localStorage.setItem(SESSION_KEY, currentUserId)
     else localStorage.removeItem(SESSION_KEY)
   }, [currentUserId])
+
+  useEffect(() => {
+    const on = () => {
+      setOnline(true)
+      setCloudError(null)
+    }
+    const off = () => setOnline(false)
+    window.addEventListener('online', on)
+    window.addEventListener('offline', off)
+    return () => {
+      window.removeEventListener('online', on)
+      window.removeEventListener('offline', off)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!CLOUD) return
+    setAuthReady(false)
+    const supabase = getSupabase()
+    let cancelled = false
+
+    const hydrate = async (session) => {
+      if (!session?.user) {
+        if (!cancelled) {
+          setCurrentUserId('')
+          setUsers([])
+          setPatients([])
+          setNotes([])
+          setUserActivityLogByUser({})
+          setCloudError(null)
+          setAuthReady(true)
+        }
+        return
+      }
+      const uid = session.user.id
+      try {
+        setCloudError(null)
+        setAuthGateMessage('')
+        const { data: profile, error: pe } = await supabase.from('profiles').select('*').eq('id', uid).single()
+        if (pe || !profile) {
+          await supabase.auth.signOut()
+          if (!cancelled) {
+            const msg =
+              'Profil fehlt: Für dieses Konto gibt es keinen Eintrag in der Tabelle „profiles“. Bitte Administrator oder Supabase-Trigger prüfen.'
+            setAuthGateMessage(msg)
+            setCloudError(msg)
+            setAuthReady(true)
+          }
+          return
+        }
+        if (!profile.is_active) {
+          await supabase.auth.signOut()
+          if (!cancelled) {
+            const msg = 'Dieser Benutzer ist deaktiviert und kann sich nicht anmelden.'
+            setAuthGateMessage(msg)
+            alert(msg)
+            setAuthReady(true)
+          }
+          return
+        }
+        const me = rowToProfileUser(profile)
+        if (!me) {
+          await supabase.auth.signOut()
+          if (!cancelled) {
+            const msg = 'Profil konnte nicht gelesen werden.'
+            setAuthGateMessage(msg)
+            setAuthReady(true)
+          }
+          return
+        }
+        if (me.role === 'admin') {
+          const list = await sbData.fetchProfiles()
+          const acts = await sbData.fetchAllUserActivity()
+          const grouped = {}
+          for (const { userId: actorId, entry } of acts) {
+            if (!actorId) continue
+            if (!grouped[actorId]) grouped[actorId] = []
+            grouped[actorId].push(entry)
+          }
+          if (!cancelled) {
+            setUsers(list)
+            setCurrentUserId(uid)
+            setPatients([])
+            setNotes([])
+            setUserActivityLogByUser(grouped)
+          }
+        } else {
+          const [p, n] = await Promise.all([sbData.fetchPatientsForUser(uid), sbData.fetchNotesForUser(uid)])
+          if (!cancelled) {
+            setUsers([me])
+            setCurrentUserId(uid)
+            setPatients(p)
+            setNotes(n)
+          }
+        }
+      } catch (err) {
+        if (!cancelled) setCloudError(err?.message || String(err))
+      } finally {
+        if (!cancelled) setAuthReady(true)
+      }
+    }
+
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!cancelled) void hydrate(session)
+    })
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!cancelled) void hydrate(session)
+    })
+
+    return () => {
+      cancelled = true
+      subscription.unsubscribe()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!CLOUD || !currentUserId || !currentUser) return undefined
+    if (currentUser.role === 'admin') {
+      const unSubP = sbData.subscribeProfiles(async () => {
+        try {
+          const list = await sbData.fetchProfiles()
+          setUsers(list)
+        } catch (e) {
+          setCloudError(e?.message || String(e))
+        }
+      })
+      const unSubA = sbData.subscribeUserActivityInserts((row) => {
+        const uid = String(row.user_id ?? '')
+        if (!uid) return
+        const entry = rowToActivityEntry(row)
+        setUserActivityLogByUser((prev) => {
+          const list = prev[uid] || []
+          if (list.some((x) => x.id === entry.id)) return prev
+          return { ...prev, [uid]: [...list, entry].slice(-MAX_USER_ACTIVITY_ENTRIES_PER_USER) }
+        })
+      })
+      return () => {
+        unSubP()
+        unSubA()
+      }
+    }
+    const unP = sbData.subscribePatients(currentUserId, (rows) => setPatients(rows))
+    const unN = sbData.subscribeNotes(currentUserId, (rows) => setNotes(rows))
+    return () => {
+      unP()
+      unN()
+    }
+  }, [currentUserId, currentUser])
 
   /**
    * Patienten/Notizen nur aus der Persistenz-Map laden, wenn sich der angemeldete Benutzer ändert.
@@ -339,6 +571,7 @@ function App() {
       setNotesModalOpen(false)
       return
     }
+    if (CLOUD) return
     const p = patientsByUserRef.current[currentUserId]
     const n = notesByUserRef.current[currentUserId]
     setPatients(Array.isArray(p) ? p : [])
@@ -346,7 +579,7 @@ function App() {
   }, [currentUserId])
 
   useEffect(() => {
-    if (!currentUserId) return
+    if (!currentUserId || CLOUD) return
     setPatientsByUser((prev) => ({ ...prev, [currentUserId]: patients }))
     setNotesByUser((prev) => ({ ...prev, [currentUserId]: notes }))
   }, [patients, notes, currentUserId])
@@ -593,14 +826,38 @@ function App() {
     const username = authForm.username.trim()
     const password = authForm.password
     if (!username || !password) return
+    setAuthGateMessage('')
+
+    if (CLOUD) {
+      try {
+        setCloudError(null)
+        const supabase = getSupabase()
+        const email = usernameToEmail(username)
+        const { error } = await supabase.auth.signInWithPassword({ email, password })
+        if (error) throw error
+        setAuthForm({ username: '', password: '' })
+      } catch (err) {
+        const friendly = mapSupabaseAuthError(err)
+        setCloudError(friendly)
+        setAuthGateMessage(friendly)
+        alert(friendly)
+      }
+      return
+    }
+
     const user = users.find((u) => u.username.toLowerCase() === username.toLowerCase())
     if (!user) {
       if (import.meta.env.DEV) console.warn('[Pflege-Notizen] Login: unbekannter Name', username)
-      alert('Login fehlgeschlagen. Benutzername oder Passwort falsch.')
+      const msg =
+        'Benutzer existiert nicht (lokaler Modus). Auf einem anderen Gerät angelegte Online-Konten sind hier nicht sichtbar – gleiche Web-App mit Supabase nutzen.'
+      setAuthGateMessage(msg)
+      alert(msg)
       return
     }
     if (!isUserActive(user)) {
-      alert('Dieser Benutzer ist deaktiviert und kann sich nicht anmelden.')
+      const msg = 'Dieser Benutzer ist deaktiviert und kann sich nicht anmelden.'
+      setAuthGateMessage(msg)
+      alert(msg)
       return
     }
 
@@ -654,7 +911,9 @@ function App() {
     }
 
     if (import.meta.env.DEV) console.warn('[Pflege-Notizen] Login: Passwort falsch für', user.username)
-    alert('Login fehlgeschlagen. Benutzername oder Passwort falsch.')
+    const msg = 'Falsches Passwort (lokaler Modus).'
+    setAuthGateMessage(msg)
+    alert(msg)
   }
 
   const clearInactivityTimers = useCallback(() => {
@@ -671,6 +930,9 @@ function App() {
 
   const clearSessionState = useCallback(() => {
     clearInactivityTimers()
+    if (CLOUD) {
+      void getSupabase().auth.signOut()
+    }
     setCurrentUserId('')
     setPatients([])
     setNotes([])
@@ -752,6 +1014,23 @@ function App() {
       alert('Benutzername existiert bereits.')
       return
     }
+    if (CLOUD) {
+      try {
+        setCloudError(null)
+        await sbAdmin.adminCreateUser({
+          username,
+          password,
+          role: adminUserForm.role === 'admin' ? 'admin' : 'user',
+        })
+        const list = await sbData.fetchProfiles()
+        setUsers(list)
+        setAdminUserForm({ username: '', password: '', role: 'user' })
+      } catch (err) {
+        setCloudError(err?.message || String(err))
+        alert(err?.message || 'Benutzer konnte nicht angelegt werden.')
+      }
+      return
+    }
     const id = createId()
     const passwordHash = await sha256Hex(password)
     setUsers((prev) => [
@@ -786,6 +1065,20 @@ function App() {
         alert('Mindestens ein aktiver Admin muss bestehen bleiben.')
         return
       }
+    }
+    if (CLOUD) {
+      void (async () => {
+        try {
+          setCloudError(null)
+          await sbAdmin.adminUpdateUser({ userId, isActive: nextActive })
+          const list = await sbData.fetchProfiles()
+          setUsers(list)
+        } catch (err) {
+          setCloudError(err?.message || String(err))
+          alert(err?.message || 'Status konnte nicht geändert werden.')
+        }
+      })()
+      return
     }
     setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, isActive: !!nextActive } : u)))
   }
@@ -857,6 +1150,25 @@ function App() {
       }
     }
 
+    if (CLOUD) {
+      try {
+        setCloudError(null)
+        await sbAdmin.adminUpdateUser({
+          userId,
+          username,
+          role,
+          ...(newPassword ? { password: newPassword } : {}),
+        })
+        const list = await sbData.fetchProfiles()
+        setUsers(list)
+        cancelUserEdit()
+      } catch (err) {
+        setCloudError(err?.message || String(err))
+        alert(err?.message || 'Speichern fehlgeschlagen.')
+      }
+      return
+    }
+
     let nextPasswordHash = target.passwordHash
     let nextLegacyPassword = ''
     if (newPassword) {
@@ -889,6 +1201,10 @@ function App() {
       username: currentUser.username,
       action: AUDIT_ACTION.PATIENT_CREATED,
     })
+    const maxSort = patients.reduce(
+      (m, p) => Math.max(m, typeof p.sortIndex === 'number' ? p.sortIndex : 0),
+      0,
+    )
     const next = {
       id: createId(),
       displayName: patientForm.displayName.trim(),
@@ -898,8 +1214,14 @@ function App() {
         .filter(Boolean),
       createdAt: now,
       auditLog: [patientCreatedEntry],
+      sortIndex: maxSort + 1,
     }
     setPatients((current) => [...current, next])
+    if (CLOUD && currentUserId) {
+      void sbData.upsertPatient(next, currentUserId).catch((err) => {
+        setCloudError(err?.message || String(err))
+      })
+    }
     appendUserActivityEntry({
       userId: currentUserId,
       username: currentUser.username,
@@ -936,6 +1258,19 @@ function App() {
         patientName: patient?.displayName || '',
       })
     }
+    if (CLOUD && currentUserId) {
+      const nextPatients = patients.map((p) => (p.id === patientId ? { ...p, deletedAt: now } : p))
+      const nextNotes = notes.map((n) =>
+        n.patientId === patientId ? { ...n, deletedAt: n.deletedAt || now } : n,
+      )
+      const pRow = nextPatients.find((p) => p.id === patientId)
+      if (pRow) {
+        void sbData.upsertPatient(pRow, currentUserId).catch((err) => setCloudError(err?.message || String(err)))
+      }
+      void Promise.all(
+        nextNotes.filter((n) => n.patientId === patientId).map((n) => sbData.upsertNote(n, currentUserId)),
+      ).catch((err) => setCloudError(err?.message || String(err)))
+    }
   }
 
   const movePatient = (patientId, direction) => {
@@ -946,6 +1281,13 @@ function App() {
       if (nextIndex < 0 || nextIndex >= current.length) return current
       const clone = [...current]
       ;[clone[index], clone[nextIndex]] = [clone[nextIndex], clone[index]]
+      if (CLOUD && currentUserId) {
+        queueMicrotask(() =>
+          sbData.savePatientSortOrder(currentUserId, clone.map((p) => p.id)).catch((err) => {
+            setCloudError(err?.message || String(err))
+          }),
+        )
+      }
       return clone
     })
     const patient = patients.find((p) => p.id === patientId)
@@ -990,6 +1332,9 @@ function App() {
       noteTitle: next.title,
     })
     setNotes((current) => [next, ...current])
+    if (CLOUD && currentUserId) {
+      void sbData.upsertNote(next, currentUserId).catch((err) => setCloudError(err?.message || String(err)))
+    }
     const patientName = patients.find((p) => p.id === patientId)?.displayName || ''
     appendUserActivityEntry({
       userId: currentUserId,
@@ -1013,19 +1358,17 @@ function App() {
     const prevSt = sanitizeNoteStatus(target.status)
     if (prevSt === nextSt) return
     const now = new Date().toISOString()
-    setNotes((current) =>
-      current.map((n) =>
-        n.id === noteId
-          ? {
-              ...n,
-              status: nextSt,
-              updatedAt: now,
-              updatedByUserId: currentUserId,
-              updatedByUsername: currentUser.username,
-            }
-          : n,
-      ),
-    )
+    const updatedNote = {
+      ...target,
+      status: nextSt,
+      updatedAt: now,
+      updatedByUserId: currentUserId,
+      updatedByUsername: currentUser.username,
+    }
+    setNotes((current) => current.map((n) => (n.id === noteId ? updatedNote : n)))
+    if (CLOUD && currentUserId) {
+      void sbData.upsertNote(updatedNote, currentUserId).catch((err) => setCloudError(err?.message || String(err)))
+    }
     if (target.patientId) {
       appendPatientAuditEntry(target.patientId, {
         action: AUDIT_ACTION.NOTE_STATUS_CHANGED,
@@ -1065,7 +1408,11 @@ function App() {
       })
     }
     const now = new Date().toISOString()
+    const softNote = target ? { ...target, deletedAt: now } : null
     setNotes((current) => current.map((n) => (n.id === noteId ? { ...n, deletedAt: now } : n)))
+    if (CLOUD && currentUserId && softNote) {
+      void sbData.upsertNote(softNote, currentUserId).catch((err) => setCloudError(err?.message || String(err)))
+    }
     if (target && currentUserId && currentUser) {
       appendUserActivityEntry({
         userId: currentUserId,
@@ -1083,9 +1430,19 @@ function App() {
   const restorePatientFromTrash = (patientId) => {
     const patient = patients.find((p) => p.id === patientId)
     setPatients((current) => current.map((p) => (p.id === patientId ? { ...p, deletedAt: '' } : p)))
-    setNotes((current) =>
-      current.map((n) => (n.patientId === patientId && n.deletedAt ? { ...n, deletedAt: '' } : n)),
+    const nextNotes = notes.map((n) =>
+      n.patientId === patientId && n.deletedAt ? { ...n, deletedAt: '' } : n,
     )
+    setNotes(nextNotes)
+    if (CLOUD && currentUserId) {
+      const pRow = patient ? { ...patient, deletedAt: '' } : null
+      if (pRow) {
+        void sbData.upsertPatient(pRow, currentUserId).catch((err) => setCloudError(err?.message || String(err)))
+      }
+      void Promise.all(
+        nextNotes.filter((n) => n.patientId === patientId).map((n) => sbData.upsertNote(n, currentUserId)),
+      ).catch((err) => setCloudError(err?.message || String(err)))
+    }
     if (currentUserId && currentUser) {
       appendUserActivityEntry({
         userId: currentUserId,
@@ -1104,6 +1461,9 @@ function App() {
     if (!ok) return
     setPatients((current) => current.filter((p) => p.id !== patientId))
     setNotes((current) => current.filter((n) => n.patientId !== patientId))
+    if (CLOUD && currentUserId) {
+      void sbData.deletePatientCascade(patientId).catch((err) => setCloudError(err?.message || String(err)))
+    }
   }
 
   const restoreNoteFromTrash = (noteId) => {
@@ -1113,7 +1473,11 @@ function App() {
       alert('Notiz kann nicht wiederhergestellt werden, solange der zugehörige Patient im Papierkorb ist.')
       return
     }
-    setNotes((current) => current.map((n) => (n.id === noteId ? { ...n, deletedAt: '' } : n)))
+    const restored = { ...note, deletedAt: '' }
+    setNotes((current) => current.map((n) => (n.id === noteId ? restored : n)))
+    if (CLOUD && currentUserId) {
+      void sbData.upsertNote(restored, currentUserId).catch((err) => setCloudError(err?.message || String(err)))
+    }
     if (currentUserId && currentUser) {
       appendUserActivityEntry({
         userId: currentUserId,
@@ -1132,6 +1496,9 @@ function App() {
     const ok = window.confirm('Notiz endgültig löschen? Diese Aktion ist unwiderruflich.')
     if (!ok) return
     setNotes((current) => current.filter((n) => n.id !== noteId))
+    if (CLOUD && currentUserId) {
+      void sbData.deleteNoteHard(noteId).catch((err) => setCloudError(err?.message || String(err)))
+    }
   }
 
   const exportJson = () => {
@@ -1150,8 +1517,13 @@ function App() {
       if (!Array.isArray(parsed.patients) || !Array.isArray(parsed.notes)) {
         throw new Error('Datei passt nicht zum erwarteten Format.')
       }
-      setPatients(parsed.patients.map(normalizePatient).filter(Boolean))
-      setNotes(parsed.notes.map(normalizeNote).filter(Boolean))
+      const normP = parsed.patients.map(normalizePatient).filter(Boolean)
+      const normN = parsed.notes.map(normalizeNote).filter(Boolean)
+      setPatients(normP)
+      setNotes(normN)
+      if (CLOUD && currentUserId) {
+        await sbData.bulkUpsertPatientsAndNotes(normP, normN, currentUserId)
+      }
       setActivePatientId('')
       setModalPatientId('')
       setNoteForm(getEmptyNoteForm())
@@ -1167,33 +1539,124 @@ function App() {
     setNotesModalOpen(true)
   }
 
+  const migrateLocalSingleUserBucket = async () => {
+    if (!CLOUD || !currentUserId || isAdmin) return
+    const ok = window.confirm(
+      'Lokale Daten (ein gespeichertes Konto) in Ihr Online-Konto übernehmen? Bereits vorhandene Online-Daten bleiben und werden mit den lokalen Einträgen ergänzt bzw. überschrieben (gleiche IDs).',
+    )
+    if (!ok) return
+    try {
+      setCloudError(null)
+      const local = loadAppData()
+      if (!local.users.length) {
+        alert('Keine lokalen Daten gefunden.')
+        return
+      }
+      if (local.users.length > 1) {
+        alert(
+          'Mehrere lokale Benutzerkonten gefunden. Bitte nutzen Sie JSON-Export/Import oder entfernen Sie alte Konten lokal.',
+        )
+        return
+      }
+      const oldId = local.users[0].id
+      const p = (local.patientsByUser[oldId] || []).map(normalizePatient).filter(Boolean)
+      const n = (local.notesByUser[oldId] || []).map(normalizeNote).filter(Boolean)
+      await sbData.bulkUpsertPatientsAndNotes(p, n, currentUserId)
+      const [freshP, freshN] = await Promise.all([
+        sbData.fetchPatientsForUser(currentUserId),
+        sbData.fetchNotesForUser(currentUserId),
+      ])
+      setPatients(freshP)
+      setNotes(freshN)
+      alert('Lokale Daten wurden übernommen.')
+    } catch (err) {
+      setCloudError(err?.message || String(err))
+      alert(err?.message || 'Migration fehlgeschlagen.')
+    }
+  }
+
   if (!currentUser) {
     return (
       <main className="app">
-        <section className="card auth-card">
-          <h1>Pflege-Notizen</h1>
-          <p>Lokale Anmeldung. Alle Daten bleiben nur auf diesem Gerät im Browser gespeichert.</p>
-          <form onSubmit={handleLogin} className="stack">
-            <input
-              value={authForm.username}
-              onChange={(event) => setAuthForm((prev) => ({ ...prev, username: event.target.value }))}
-              placeholder="Anmeldename"
-            />
-            <input
-              type="password"
-              value={authForm.password}
-              onChange={(event) => setAuthForm((prev) => ({ ...prev, password: event.target.value }))}
-              placeholder="Passwort"
-            />
-            <button type="submit">Anmelden</button>
-          </form>
-        </section>
+        <DataModeBanner cloud={CLOUD} host={SUPABASE_PROJECT_HOST} />
+        {CLOUD && !authReady && (
+          <section className="card auth-card">
+            <h1>Pflege-Notizen</h1>
+            <p>Verbindung wird hergestellt …</p>
+          </section>
+        )}
+        {(!CLOUD || authReady) && (
+          <section className="card auth-card">
+            <h1>Pflege-Notizen</h1>
+            <p>
+              {CLOUD
+                ? 'Online-Anmeldung über Supabase. Passwörter werden sicher serverseitig geprüft (kein Klartext in der Datenbank).'
+                : 'Lokale Anmeldung. Alle Daten bleiben nur auf diesem Gerät im Browser gespeichert.'}
+            </p>
+            {CLOUD && (
+              <p className="auth-cloud-hint">
+                Aus Ihrem Anmeldenamen wird intern eine E-Mail gebildet (z. B.{' '}
+                <strong>{usernameToEmail(authForm.username.trim() || 'max')}</strong>) – Sie geben trotzdem nur
+                Anmeldename und Passwort ein.
+              </p>
+            )}
+            {(CLOUD && cloudError) || authGateMessage ? (
+              <div className="backup-hint backup-hint--warn" role="alert">
+                {authGateMessage || cloudError}
+              </div>
+            ) : null}
+            {CLOUD && !online && (
+              <div className="backup-hint backup-hint--warn" role="status">
+                Keine Netzwerkverbindung. Anmeldung ist offline nicht möglich.
+              </div>
+            )}
+            <form onSubmit={handleLogin} className="stack">
+              <input
+                value={authForm.username}
+                onChange={(event) => {
+                  setAuthGateMessage('')
+                  setCloudError(null)
+                  setAuthForm((prev) => ({ ...prev, username: event.target.value }))
+                }}
+                placeholder="Anmeldename"
+                autoComplete="username"
+              />
+              <input
+                type="password"
+                value={authForm.password}
+                onChange={(event) => setAuthForm((prev) => ({ ...prev, password: event.target.value }))}
+                placeholder="Passwort"
+                autoComplete="current-password"
+              />
+              <button type="submit">Anmelden</button>
+            </form>
+          </section>
+        )}
       </main>
     )
   }
 
   return (
     <main className={discreteMode ? 'app discrete' : 'app'}>
+      <DataModeBanner cloud={CLOUD} host={SUPABASE_PROJECT_HOST} />
+      {CLOUD && cloudError && (
+        <div className="backup-hint backup-hint--warn" role="alert">
+          <strong>Online-Daten:</strong> {cloudError}
+        </div>
+      )}
+      {CLOUD && !online && (
+        <div className="backup-hint backup-hint--warn" role="status">
+          Offline – Änderungen sind ggf. nicht möglich, bis die Verbindung wieder steht.
+        </div>
+      )}
+      {CLOUD && currentUser && !isAdmin && (
+        <div className="backup-hint backup-hint--info" role="region" aria-label="Migration">
+          <span>Früher nur lokal gespeichert? </span>
+          <button type="button" className="btn-import" onClick={() => void migrateLocalSingleUserBucket()}>
+            Lokale Daten übernehmen (ein Konto)
+          </button>
+        </div>
+      )}
       {inactivityWarningVisible && (
         <div className="inactivity-warning-overlay" role="alert" aria-live="polite">
           <div className="inactivity-warning-card card">
@@ -1212,8 +1675,12 @@ function App() {
           <h1>{isAdmin ? 'Admin-Verwaltung' : 'Pflege-Notizen'}</h1>
           <p>
             {isAdmin
-              ? 'Benutzerverwaltung und Rollen lokal im Browser. Keine Cloud, keine Server-Kommunikation.'
-              : 'Lokal im Browser. Keine Cloud, keine Server-Kommunikation.'}
+              ? CLOUD
+                ? 'Benutzerverwaltung und Rollen in der Online-Datenbank (Supabase).'
+                : 'Benutzerverwaltung und Rollen lokal im Browser. Keine Cloud, keine Server-Kommunikation.'
+              : CLOUD
+                ? 'Patienten und Notizen werden online gespeichert und zwischen Ihren Geräten synchronisiert.'
+                : 'Lokal im Browser. Keine Cloud, keine Server-Kommunikation.'}
           </p>
           <small className="current-user">Angemeldet als: {currentUser.username}</small>
           <small className="current-user">Rolle: {isAdmin ? 'Admin' : 'Benutzer'}</small>
